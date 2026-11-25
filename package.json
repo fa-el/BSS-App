@@ -1,0 +1,15 @@
+{
+  "name": "bss-app",
+  "private": true,
+  "workspaces": ["apps/*", "packages/*"],
+  "scripts": {
+    "db:up": "docker compose up -d db",
+    "db:down": "docker compose down",
+    "db:migrate": "bun --cwd apps/api run db:migrate",
+    "db:seed": "bun --cwd apps/api run db:seed",
+    "dev:api": "bun --cwd apps/api run dev",
+    "dev:web": "bun --cwd apps/web run dev",
+    "test": "bun test packages apps/api",
+    "typecheck": "bun --cwd packages/core run typecheck && bun --cwd apps/api run typecheck && bun --cwd apps/web run typecheck"
+  }
+}

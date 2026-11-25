@@ -1,0 +1,18 @@
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: bss
+      POSTGRES_PASSWORD: bss
+      POSTGRES_DB: bss
+    ports:
+      - "127.0.0.1:5433:5432"
+    volumes:
+      - bss-db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U bss"]
+      interval: 5s
+      retries: 10
+
+volumes:
+  bss-db:
