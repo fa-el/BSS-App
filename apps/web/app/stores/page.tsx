@@ -8,6 +8,7 @@ import { AppBadge, NoAppBadge, Alert, Button, Card, Empty, Field, Input, PageHea
 import { api } from "@/lib/api";
 import { parseRupiah, storeLabel } from "@/lib/format";
 import { useAsync } from "@/lib/use-async";
+import { useAuth } from "@/lib/auth";
 
 type Row = { itemName: string; price: string };
 const emptyRow = (): Row => ({ itemName: "", price: "" });
@@ -22,6 +23,7 @@ export default function StoresPage() {
 
 function Stores() {
   const router = useRouter();
+  const canManage = useAuth().can("manage");
   const [q, setQ] = useState("");
   // "" = all, "none" = without app, otherwise application id
   const params = useSearchParams();
@@ -103,7 +105,7 @@ function Stores() {
   return (
     <>
       <PageHeader title="Toko" subtitle="Daftar toko beserta katalog barang dan harganya" />
-      <div className="grid gap-4 lg:grid-cols-[1fr_420px]">
+      <div className={canManage ? "grid gap-4 lg:grid-cols-[1fr_420px]" : "grid gap-4"}>
         <Card
           title={`Daftar toko${data ? ` (${data.length})` : ""}`}
           actions={
@@ -146,6 +148,7 @@ function Stores() {
           )}
         </Card>
 
+        {canManage && (
         <div ref={formRef} className="scroll-mt-20">
         <Card title="Tambah toko">
           <form onSubmit={submit} className="space-y-3">
@@ -223,6 +226,7 @@ function Stores() {
           </form>
         </Card>
         </div>
+        )}
       </div>
     </>
   );

@@ -5,8 +5,10 @@ import { SearchSelect } from "@/components/search-select";
 import { Alert, Button, Card, Empty, Input, PageHeader, cx } from "@/components/ui";
 import { api, type Participant } from "@/lib/api";
 import { useAsync } from "@/lib/use-async";
+import { useAuth } from "@/lib/auth";
 
 export default function ParticipantsPage() {
+  const canManage = useAuth().can("manage");
   const [q, setQ] = useState("");
   const [filter, setFilter] = useState<"all" | "active" | "inactive">("all");
   const { data, error, reload } = useAsync(
@@ -30,7 +32,7 @@ export default function ParticipantsPage() {
   return (
     <>
       <PageHeader title="Peserta" subtitle="Master peserta yang dapat dipakai ulang di setiap transaksi" />
-      <div className="grid gap-4 lg:grid-cols-[1fr_320px]">
+      <div className={canManage ? "grid gap-4 lg:grid-cols-[1fr_320px]" : "grid gap-4"}>
         <Card
           title="Daftar peserta"
           actions={
@@ -91,12 +93,14 @@ export default function ParticipantsPage() {
                       </span>
                     </td>
                     <td className="py-2 text-right">
+                      {canManage && (
                       <div className="inline-flex gap-1">
                         <Button variant="ghost" onClick={() => setEditing({ id: p.id, name: p.name })}>Ubah</Button>
                         <Button variant="ghost" onClick={() => run(() => api.updateParticipant(p.id, { isActive: !p.isActive }))}>
                           {p.isActive ? "Nonaktifkan" : "Aktifkan"}
                         </Button>
                       </div>
+                      )}
                     </td>
                   </tr>
                 ))}
@@ -104,6 +108,7 @@ export default function ParticipantsPage() {
             </table>
           )}
         </Card>
+        {canManage && (
         <Card title="Tambah peserta">
           <form
             className="space-y-3"
@@ -120,6 +125,7 @@ export default function ParticipantsPage() {
             <Button type="submit" className="w-full" disabled={!newName.trim()}>Tambah</Button>
           </form>
         </Card>
+        )}
       </div>
     </>
   );

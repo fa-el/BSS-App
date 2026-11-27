@@ -6,6 +6,7 @@ import { SearchSelect } from "@/components/search-select";
 import { Alert, Button, Card, Empty, Input, PageHeader, cx } from "@/components/ui";
 import { api, type Application } from "@/lib/api";
 import { useAsync } from "@/lib/use-async";
+import { useAuth } from "@/lib/auth";
 
 const STATUS_OPTIONS = [
   { value: "all", label: "Semua status" },
@@ -14,6 +15,7 @@ const STATUS_OPTIONS = [
 ];
 
 export default function ApplicationsPage() {
+  const canManage = useAuth().can("manage");
   const [q, setQ] = useState("");
   const [filter, setFilter] = useState("all");
   const { data, error, reload } = useAsync(() => api.applications({ q, active: filter === "all" ? undefined : filter === "active" }), [q, filter]);
@@ -34,7 +36,7 @@ export default function ApplicationsPage() {
   return (
     <>
       <PageHeader title="Aplikasi" subtitle="Sumber pemesanan toko, mis. Grab, Gojek, atau aplikasi milik brand (Fore)" />
-      <div className="grid gap-4 lg:grid-cols-[1fr_320px]">
+      <div className={canManage ? "grid gap-4 lg:grid-cols-[1fr_320px]" : "grid gap-4"}>
         <Card
           title="Daftar aplikasi"
           actions={
@@ -89,12 +91,14 @@ export default function ApplicationsPage() {
                       </span>
                     </td>
                     <td className="py-2 text-right">
+                      {canManage && (
                       <div className="inline-flex gap-1">
                         <Button variant="ghost" onClick={() => setEditing({ id: a.id, name: a.name })}>Ubah</Button>
                         <Button variant="ghost" onClick={() => run(() => api.updateApplication(a.id, { isActive: !a.isActive }))}>
                           {a.isActive ? "Nonaktifkan" : "Aktifkan"}
                         </Button>
                       </div>
+                      )}
                     </td>
                   </tr>
                 ))}
@@ -102,6 +106,7 @@ export default function ApplicationsPage() {
             </table>
           )}
         </Card>
+        {canManage && (
         <Card title="Tambah aplikasi">
           <form
             className="space-y-3"
@@ -121,6 +126,7 @@ export default function ApplicationsPage() {
             Toko yang sama di aplikasi berbeda dibuat sebagai toko terpisah, karena harganya bisa berbeda.
           </p>
         </Card>
+        )}
       </div>
     </>
   );

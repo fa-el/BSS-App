@@ -1,16 +1,118 @@
 @import "tailwindcss";
 
+/* `dark:` utilities follow the class on <html> (set by the theme toggle), not only the OS setting */
+@custom-variant dark (&:where(.dark, .dark *));
+
+/*
+ * Palette — a muted steel blue with low-saturation neutrals, tuned for long reading sessions:
+ * no pure white surfaces or pure black text in light mode, no pure black background in dark mode.
+ * Components use these tokens (slate/brand/status), so dark mode only has to redefine them.
+ */
 @theme {
-  --color-brand-50: #eef4fb;
-  --color-brand-100: #dce6f1;
-  --color-brand-500: #3b6ea8;
-  --color-brand-600: #2b5a8f;
-  --color-brand-700: #1f4470;
-  --color-brand-900: #16304f;
+  --color-white: #fcfdfe;
+
+  --color-slate-50: #f3f5f8;
+  --color-slate-100: #e8ecf1;
+  --color-slate-200: #d9dfe6;
+  --color-slate-300: #c1cad4;
+  --color-slate-400: #929fae;
+  --color-slate-500: #667485;
+  --color-slate-600: #4d5a69;
+  --color-slate-700: #3b4654;
+  --color-slate-800: #2b3440;
+  --color-slate-900: #1e252e;
+
+  --color-brand-50: #edf2f7;
+  --color-brand-100: #d9e3ee;
+  --color-brand-500: #5a7ea4;
+  --color-brand-600: #4a6c91;
+  --color-brand-700: #3c5876;
+  --color-brand-900: #26394e;
+
+  --color-emerald-50: #ebf6f0;
+  --color-emerald-100: #d4ede0;
+  --color-emerald-200: #b2dcc5;
+  --color-emerald-600: #3d8a63;
+  --color-emerald-700: #32704f;
+  --color-emerald-800: #295b41;
+  --color-emerald-900: #214a35;
+
+  --color-amber-50: #faf5e8;
+  --color-amber-100: #f4e9c7;
+  --color-amber-200: #e9d79c;
+  --color-amber-800: #775817;
+  --color-amber-900: #5e4613;
+
+  --color-red-50: #faefef;
+  --color-red-100: #f4dcdc;
+  --color-red-200: #e9bfbf;
+  --color-red-600: #b04848;
+  --color-red-700: #943c3c;
+  --color-red-800: #7a3232;
+  --color-red-900: #622929;
+
+  --color-violet-100: #eae5f4;
+  --color-violet-800: #54408a;
+}
+
+/* Dark theme (screen only: printing and image export always use the light palette) */
+@media screen {
+  html.dark {
+    color-scheme: dark;
+
+    /* "white" is the card/surface colour; text-white on coloured buttons becomes dark text */
+    --color-white: #1b232d;
+
+    --color-slate-50: #131920;
+    --color-slate-100: #222b36;
+    --color-slate-200: #2d3744;
+    --color-slate-300: #3b4654;
+    --color-slate-400: #6d7b8b;
+    --color-slate-500: #8b98a7;
+    --color-slate-600: #a6b1bd;
+    --color-slate-700: #bdc6d0;
+    --color-slate-800: #d1d8df;
+    --color-slate-900: #e0e5ea;
+
+    --color-brand-50: #1d2a39;
+    --color-brand-100: #253549;
+    --color-brand-500: #7f9ec0;
+    --color-brand-600: #7395bb;
+    --color-brand-700: #9cb6d3;
+    --color-brand-900: #c8d7e7;
+
+    --color-emerald-50: #15261e;
+    --color-emerald-100: #1a3126;
+    --color-emerald-200: #264a39;
+    --color-emerald-600: #62b48b;
+    --color-emerald-700: #7dc3a0;
+    --color-emerald-800: #9ed3b7;
+    --color-emerald-900: #bfe3cf;
+
+    --color-amber-50: #2a2313;
+    --color-amber-100: #352c15;
+    --color-amber-200: #4d401e;
+    --color-amber-800: #e0c07a;
+    --color-amber-900: #ead29b;
+
+    --color-red-50: #2b1919;
+    --color-red-100: #3a1f1f;
+    --color-red-200: #552c2c;
+    --color-red-600: #d67b7b;
+    --color-red-700: #e19494;
+    --color-red-800: #e9abab;
+    --color-red-900: #f0c4c4;
+
+    --color-violet-100: #2a2440;
+    --color-violet-800: #c2b3e8;
+  }
 }
 
 body {
   @apply bg-slate-50 text-slate-800 antialiased;
+  transition:
+    background-color 0.15s ease,
+    color 0.15s ease;
 }
 
 input[type="number"]::-webkit-inner-spin-button,

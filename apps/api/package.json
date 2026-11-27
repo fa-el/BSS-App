@@ -11,7 +11,8 @@
     "db:seed": "bun src/db/seed.ts",
     "db:import-stores": "bun src/db/import-stores.ts",
     "test": "bun test",
-    "typecheck": "tsc -p ."
+    "typecheck": "tsc -p .",
+    "user:create-owner": "bun src/db/create-owner.ts"
   },
   "dependencies": {
     "@bss/core": "workspace:*",

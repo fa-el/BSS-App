@@ -10,23 +10,39 @@ const { db, sqlClient } = await import("./db/client");
 const { migrate } = await import("drizzle-orm/postgres-js/migrator");
 const { sql } = await import("drizzle-orm");
 const { createApp } = await import("./app");
+const AU = await import("./services/auth");
 
 const app = createApp();
-const call = async (method: string, path: string, body?: unknown) => {
+
+/** Request as the holder of `cookie` (null = anonymous). */
+const as = (cookie: string | null) => async (method: string, path: string, body?: unknown) => {
+  const headers: Record<string, string> = {};
+  if (body !== undefined) headers["content-type"] = "application/json";
+  if (cookie) headers.cookie = cookie;
   const res = await app.handle(
-    new Request(`http://test/api/v1${path}`, {
-      method,
-      headers: body === undefined ? {} : { "content-type": "application/json" },
-      body: body === undefined ? undefined : JSON.stringify(body),
-    }),
+    new Request(`http://test/api/v1${path}`, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) }),
   );
   const text = await res.text();
-  return { status: res.status, body: text ? JSON.parse(text) : undefined };
+  return { status: res.status, body: text ? JSON.parse(text) : undefined, headers: res.headers };
 };
+
+async function login(username: string, password: string) {
+  const res = await as(null)("POST", "/auth/login", { username, password });
+  if (res.status !== 200) throw new Error(`login ${username}: ${res.status} ${JSON.stringify(res.body)}`);
+  return res.headers.get("set-cookie")!.split(";")[0]!;
+}
+
+// most tests run as the owner of group "Main"
+let ownerCookie = "";
+const call = (method: string, path: string, body?: unknown) => as(ownerCookie)(method, path, body);
 
 beforeAll(async () => {
   await db.execute(sql`drop schema if exists public cascade; create schema public; drop schema if exists drizzle cascade;`);
   await migrate(db, { migrationsFolder: new URL("../drizzle", import.meta.url).pathname });
+  await AU.createUser({ username: "boss", password: "owner", isOwner: true });
+  ownerCookie = await login("boss", "owner");
+  const g = await call("POST", "/groups", { name: "Main" });
+  if (g.status !== 201) throw new Error(JSON.stringify(g.body));
 });
 afterAll(() => sqlClient.end());
 
@@ -171,7 +187,7 @@ describe("Marlan end-to-end", () => {
   });
 
   test("xlsx export", async () => {
-    const res = await app.handle(new Request(`http://test/api/v1/transactions/${trxId}/export.xlsx`));
+    const res = await app.handle(new Request(`http://test/api/v1/transactions/${trxId}/export.xlsx`, { headers: { cookie: ownerCookie } }));
     expect(res.status).toBe(200);
     expect(res.headers.get("content-type")).toContain("spreadsheetml");
     expect((await res.arrayBuffer()).byteLength).toBeGreaterThan(1000);
@@ -216,17 +232,90 @@ describe("applications", () => {
   });
 });
 
+describe("payment info & telegram", () => {
+  let trxId: number;
+  beforeAll(async () => {
+    const store = (await call("POST", "/stores", { name: "Toko Bayar", items: [{ itemName: "Nasi", unitPrice: 20000 }] })).body;
+    const p = (await call("POST", "/participants", { name: "Payer" })).body;
+    trxId = (await call("POST", "/transactions", { storeId: store.id, transactionDate: "2026-04-01", participantIds: [p.id] })).body.id;
+    const d = (await call("GET", `/transactions/${trxId}`)).body;
+    await call("PUT", `/transactions/${trxId}/allocations`, {
+      allocations: [{ transactionItemId: d.items[0].id, transactionParticipantId: d.participants[0].id, quantity: 1 }],
+    });
+    await call("PUT", `/transactions/${trxId}/pricing`, { finalPrice: 15000, parkingAmount: 0 });
+  });
+
+  test("payment info is editable even after finalize and appears in recent list", async () => {
+    await call("POST", `/transactions/${trxId}/finalize`, {});
+    const r = await call("PUT", `/transactions/${trxId}/payment-info`, { paymentTo: " Farly OVO ", paymentAccount: "081234567890" });
+    expect(r.status).toBe(200);
+    expect(r.body).toEqual({ paymentTo: "Farly OVO", paymentAccount: "081234567890" });
+    expect((await call("GET", `/transactions/${trxId}`)).body.paymentTo).toBe("Farly OVO");
+    expect((await call("GET", "/payment-info/recent")).body[0]).toEqual({ paymentTo: "Farly OVO", paymentAccount: "081234567890" });
+  });
+
+  test("telegram: not configured → 503", async () => {
+    delete process.env.TELEGRAM_BOT_TOKEN;
+    expect((await call("GET", "/telegram/status")).body).toEqual({ configured: false });
+    const form = new FormData();
+    form.set("photo", new File([new Uint8Array([137, 80, 78, 71])], "x.png", { type: "image/png" }));
+    const res = await app.handle(new Request(`http://test/api/v1/transactions/${trxId}/telegram`, { method: "POST", body: form, headers: { cookie: ownerCookie } }));
+    expect(res.status).toBe(503);
+  });
+
+  test("telegram: sends photo with payment caption", async () => {
+    let received: { path: string; chatId: string | null; caption: string | null; photoType: string | null } | null = null;
+    const fake = Bun.serve({
+      port: 0,
+      async fetch(req) {
+        const form = await req.formData();
+        const photo = form.get("photo") as File | null;
+        received = { path: new URL(req.url).pathname, chatId: form.get("chat_id") as string, caption: form.get("caption") as string, photoType: photo?.type ?? null };
+        return Response.json({ ok: true, result: {} });
+      },
+    });
+    process.env.TELEGRAM_BOT_TOKEN = "123:abc";
+    process.env.TELEGRAM_CHAT_ID = "-1001";
+    process.env.TELEGRAM_API_URL = `http://localhost:${fake.port}`;
+    try {
+      const form = new FormData();
+      form.set("photo", new File([new Uint8Array([137, 80, 78, 71])], "ringkasan.png", { type: "image/png" }));
+      const res = await app.handle(new Request(`http://test/api/v1/transactions/${trxId}/telegram`, { method: "POST", body: form, headers: { cookie: ownerCookie } }));
+      expect(res.status).toBe(200);
+      expect(received!.path).toBe("/bot123:abc/sendPhoto");
+      expect(received!.chatId).toBe("-1001");
+      expect(received!.photoType).toBe("image/png");
+      expect(received!.caption).toContain("Toko Bayar");
+      expect(received!.caption).toContain("Farly OVO\n081234567890");
+      expect(received!.caption).toContain("Payer: Rp15.000");
+
+      // Telegram errors are surfaced
+      fake.reload({ fetch: () => Response.json({ ok: false, description: "Bad Request: chat not found" }, { status: 400 }) });
+      const bad = await app.handle(new Request(`http://test/api/v1/transactions/${trxId}/telegram`, { method: "POST", body: form, headers: { cookie: ownerCookie } }));
+      expect(bad.status).toBe(502);
+      expect(((await bad.json()) as { error: { message: string } }).error.message).toContain("chat not found");
+    } finally {
+      fake.stop();
+      delete process.env.TELEGRAM_BOT_TOKEN;
+      delete process.env.TELEGRAM_CHAT_ID;
+      delete process.env.TELEGRAM_API_URL;
+    }
+  });
+});
+
 describe("real HTTP server", () => {
   // app.handle() skips Bun's native router; numeric path params once broke only there.
   test("path params work through Bun.serve", async () => {
     const server = createApp().listen(0);
     try {
       const base = `http://localhost:${server.server!.port}/api/v1`;
-      const list = await (await fetch(`${base}/transactions?page=1&pageSize=5`)).json();
+      const opts = { headers: { cookie: ownerCookie } };
+      const list = await (await fetch(`${base}/transactions?page=1&pageSize=5`, opts)).json();
       expect(list.data.length).toBeGreaterThan(0);
-      expect((await fetch(`${base}/transactions/${list.data[0].id}`)).status).toBe(200);
-      expect((await fetch(`${base}/transactions/${list.data[0].id}/results`)).status).toBe(200);
-      expect((await fetch(`${base}/transactions/abc`)).status).toBe(400);
+      expect((await fetch(`${base}/transactions/${list.data[0].id}`, opts)).status).toBe(200);
+      expect((await fetch(`${base}/transactions/${list.data[0].id}/results`, opts)).status).toBe(200);
+      expect((await fetch(`${base}/transactions/abc`, opts)).status).toBe(400);
+      expect((await fetch(`${base}/transactions`)).status).toBe(401);
     } finally {
       server.stop();
     }
@@ -278,5 +367,152 @@ describe("finalization guards", () => {
     await call("PATCH", `/stores/${s.id}`, { isActive: false });
     const r = await call("POST", "/transactions", { storeId: s.id, transactionDate: "2026-02-04" });
     expect(r.body.error.code).toBe("STORE_INACTIVE");
+  });
+});
+
+describe("auth, roles & groups", () => {
+  let storeId: number;
+  let participantId: number;
+  const cookies: Record<string, string> = {};
+
+  beforeAll(async () => {
+    storeId = (await call("POST", "/stores", { name: "Toko Auth", items: [{ itemName: "Kopi", unitPrice: 10000 }] })).body.id;
+    participantId = (await call("POST", "/participants", { name: "Anggota Auth" })).body.id;
+    for (const role of ["admin", "user", "guest"] as const) {
+      const r = await call("POST", "/members", { username: `${role}1`, password: "pass1234", role });
+      expect(r.status).toBe(201);
+      expect(r.body.created).toBe(true);
+      cookies[role] = await login(`${role}1`, "pass1234");
+    }
+  });
+
+  test("login, me, logout", async () => {
+    expect((await as(null)("POST", "/auth/login", { username: "boss", password: "wrong" })).status).toBe(401);
+    expect((await as(null)("POST", "/auth/login", { username: "nobody", password: "x" })).status).toBe(401);
+    expect((await as(null)("GET", "/transactions")).status).toBe(401);
+    const me = (await as(cookies.user!)("GET", "/auth/me")).body;
+    // single group → selected automatically at login
+    expect(me).toMatchObject({ user: { username: "user1", isOwner: false }, activeGroup: { name: "Main", role: "user" } });
+
+    const temp = await login("guest1", "pass1234");
+    expect((await as(temp)("POST", "/auth/logout")).status).toBe(204);
+    expect((await as(temp)("GET", "/auth/me")).status).toBe(401);
+  });
+
+  test("only owner accounts create groups", async () => {
+    expect((await as(cookies.admin!)("POST", "/groups", { name: "X" })).status).toBe(403);
+  });
+
+  test("guest: read only", async () => {
+    const g = as(cookies.guest!);
+    expect((await g("GET", "/transactions")).status).toBe(200);
+    expect((await g("GET", "/dashboard")).status).toBe(200);
+    expect((await g("POST", "/transactions", { storeId, transactionDate: "2026-05-01" })).status).toBe(403);
+    expect((await g("POST", "/participants", { name: "Z" })).status).toBe(403);
+    expect((await g("GET", "/members")).status).toBe(403);
+  });
+
+  test("user: transactions only, records creator and deleter", async () => {
+    const u = as(cookies.user!);
+    expect((await u("POST", "/participants", { name: "Z" })).status).toBe(403);
+    expect((await u("POST", "/stores", { name: "Z" })).status).toBe(403);
+    expect((await u("GET", "/members")).status).toBe(403);
+
+    const trx = await u("POST", "/transactions", { storeId, transactionDate: "2026-05-01", participantIds: [participantId] });
+    expect(trx.status).toBe(201);
+    expect((await u("GET", `/transactions/${trx.body.id}`)).body.createdByName).toBe("user1");
+    expect((await u("DELETE", `/transactions/${trx.body.id}`)).status).toBe(204);
+
+    // deleted transactions stay viewable with who deleted them
+    const detail = (await u("GET", `/transactions/${trx.body.id}`)).body;
+    expect(detail.deletedByName).toBe("user1");
+    expect(detail.deletedAt).not.toBeNull();
+    const deleted = (await u("GET", "/transactions?status=DELETED")).body.data;
+    expect(deleted.map((t: { id: number }) => t.id)).toContain(trx.body.id);
+    expect((await u("GET", "/transactions")).body.data.map((t: { id: number }) => t.id)).not.toContain(trx.body.id);
+    expect((await u("PUT", `/transactions/${trx.body.id}/pricing`, { finalPrice: 1, parkingAmount: 0 })).status).toBe(404);
+  });
+
+  test("user cannot reopen; admin can", async () => {
+    const trx = (await call("POST", "/transactions", { storeId, transactionDate: "2026-05-02", participantIds: [participantId] })).body;
+    const d = (await call("GET", `/transactions/${trx.id}`)).body;
+    await call("PUT", `/transactions/${trx.id}/allocations`, {
+      allocations: [{ transactionItemId: d.items[0].id, transactionParticipantId: d.participants[0].id, quantity: 1 }],
+    });
+    await call("PUT", `/transactions/${trx.id}/pricing`, { finalPrice: 9000, parkingAmount: 0 });
+    expect((await as(cookies.user!)("POST", `/transactions/${trx.id}/finalize`, {})).status).toBe(200);
+    expect((await as(cookies.user!)("POST", `/transactions/${trx.id}/reopen`, { reason: "x" })).status).toBe(403);
+    const r = await as(cookies.admin!)("POST", `/transactions/${trx.id}/reopen`, { reason: "koreksi" });
+    expect(r.status).toBe(200);
+    expect(r.body.events.map((e: { action: string; byName: string }) => `${e.action}:${e.byName}`)).toEqual(["REOPEN:admin1", "FINALIZE:user1"]);
+  });
+
+  test("members: admin manages admin/user/guest but not owner or self", async () => {
+    const a = as(cookies.admin!);
+    const list = (await a("GET", "/members")).body as { userId: number; username: string; role: string }[];
+    const id = (name: string) => list.find((m) => m.username === name)!.userId;
+    expect((await a("PATCH", `/members/${id("guest1")}`, { role: "user" })).status).toBe(200);
+    expect((await a("PATCH", `/members/${id("boss")}`, { role: "guest" })).status).toBe(403);
+    expect((await a("PATCH", `/members/${id("admin1")}`, { role: "guest" })).status).toBe(403);
+    expect((await a("PATCH", `/members/${id("guest1")}`, { role: "owner" })).status).toBe(400);
+    expect((await a("PUT", `/members/${id("guest1")}/password`, { newPassword: "baru1234" })).status).toBe(204);
+    expect(await login("guest1", "baru1234")).toContain("bss_session=");
+    expect((await a("POST", "/members", { username: "guest1", role: "guest" })).status).toBe(409);
+    expect((await a("POST", "/members", { username: "nopass", role: "guest" })).status).toBe(422);
+  });
+
+  test("group isolation", async () => {
+    const mainTrx = (await call("POST", "/transactions", { storeId, transactionDate: "2026-05-03" })).body;
+    // the owner creates a second group and switches to it
+    const second = await call("POST", "/groups", { name: "Second" });
+    expect(second.body.activeGroup.name).toBe("Second");
+    expect((await call("GET", `/transactions/${mainTrx.id}`)).status).toBe(404);
+    expect((await call("GET", "/transactions")).body.total).toBe(0);
+    expect((await call("GET", "/participants")).body).toEqual([]);
+    // participants of another group cannot be used
+    const t2 = (await call("POST", "/transactions", { storeId, transactionDate: "2026-05-03" })).body;
+    expect((await call("POST", `/transactions/${t2.id}/participants`, { participantIds: [participantId] })).status).toBe(422);
+    // admin1 is not a member of Second
+    expect((await as(cookies.admin!)("PUT", "/auth/me/group", { groupId: second.body.activeGroup.id })).status).toBe(403);
+    // back to Main
+    const main = second.body.groups.find((g: { name: string }) => g.name === "Main");
+    await call("PUT", "/auth/me/group", { groupId: main.id });
+    expect((await call("GET", `/transactions/${mainTrx.id}`)).status).toBe(200);
+  });
+
+  test("self-registration creates an owner who starts without a group", async () => {
+    expect((await as(null)("GET", "/auth/registration")).body).toEqual({ enabled: true });
+    const r = await as(null)("POST", "/auth/register", { username: "pendaftar", password: "daftar123" });
+    expect(r.status).toBe(201);
+    expect(r.body).toMatchObject({ user: { username: "pendaftar", isOwner: true }, groups: [], activeGroup: null });
+    const cookie = r.headers.get("set-cookie")!.split(";")[0]!;
+    expect((await as(cookie)("GET", "/transactions")).body.error.code).toBe("NO_GROUP");
+    const g = await as(cookie)("POST", "/groups", { name: "Group Pendaftar" });
+    expect(g.body.activeGroup).toMatchObject({ name: "Group Pendaftar", role: "owner" });
+    expect((await as(null)("POST", "/auth/register", { username: "PENDAFTAR", password: "x1234" })).status).toBe(409);
+
+    process.env.ALLOW_REGISTRATION = "false";
+    expect((await as(null)("POST", "/auth/register", { username: "tutup", password: "x1234" })).status).toBe(403);
+    delete process.env.ALLOW_REGISTRATION;
+  });
+
+  test("member candidates: existing accounts not yet in the group", async () => {
+    const list = (await call("GET", "/members/candidates")).body.map((u: { username: string }) => u.username);
+    expect(list).toContain("pendaftar");
+    expect(list).not.toContain("boss");
+    expect(list).not.toContain("user1");
+    expect((await call("GET", "/members/candidates?q=pend")).body.map((u: { username: string }) => u.username)).toEqual(["pendaftar"]);
+    expect((await as(cookies.user!)("GET", "/members/candidates")).status).toBe(403);
+    // adding an existing account needs no password
+    const added = await call("POST", "/members", { username: "pendaftar", role: "guest" });
+    expect(added.body).toMatchObject({ username: "pendaftar", role: "guest", created: false });
+    expect((await call("GET", "/members/candidates")).body.map((u: { username: string }) => u.username)).not.toContain("pendaftar");
+  });
+
+  test("change own password", async () => {
+    const u = as(cookies.user!);
+    expect((await u("PUT", "/auth/me/password", { currentPassword: "salah", newPassword: "abcd1234" })).status).toBe(422);
+    expect((await u("PUT", "/auth/me/password", { currentPassword: "pass1234", newPassword: "abcd1234" })).status).toBe(204);
+    expect(await login("user1", "abcd1234")).toContain("bss_session=");
   });
 });

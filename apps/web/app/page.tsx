@@ -5,6 +5,7 @@ import { AppBadge, Alert, Card, Empty, PageHeader, StatusBadge } from "@/compone
 import { api } from "@/lib/api";
 import { formatDate, formatRupiah } from "@/lib/format";
 import { useAsync } from "@/lib/use-async";
+import { useAuth } from "@/lib/auth";
 
 function Stat({ label, value, hint }: { label: string; value: string; hint?: string }) {
   return (
@@ -18,15 +19,18 @@ function Stat({ label, value, hint }: { label: string; value: string; hint?: str
 
 export default function DashboardPage() {
   const { data, error } = useAsync(() => api.dashboard(), []);
+  const { can } = useAuth();
   return (
     <>
       <PageHeader
         title="Dashboard"
         subtitle="Ringkasan belanja bersama"
         actions={
-          <Link href="/transactions/new" className="rounded-md bg-brand-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-brand-700">
-            + Transaksi baru
-          </Link>
+          can("write") && (
+            <Link href="/transactions/new" className="rounded-md bg-brand-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-brand-700">
+              + Transaksi baru
+            </Link>
+          )
         }
       />
       {error && <Alert tone="error">{error.message}</Alert>}

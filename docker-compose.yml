@@ -1,6 +1,9 @@
+# Development: `bun run db:up` starts only the database.
+# Full stack:  `docker compose up -d --build`  → http://localhost:3000 (WEB_PORT to change)
 services:
   db:
     image: postgres:16-alpine
+    restart: unless-stopped
     environment:
       POSTGRES_USER: bss
       POSTGRES_PASSWORD: bss
@@ -13,6 +16,36 @@ services:
       test: ["CMD-SHELL", "pg_isready -U bss"]
       interval: 5s
       retries: 10
+
+  api:
+    build:
+      context: .
+      dockerfile: apps/api/Dockerfile
+    restart: unless-stopped
+    # TELEGRAM_* (and other settings) come from apps/api/.env when present
+    env_file:
+      - path: apps/api/.env
+        required: false
+    environment:
+      DATABASE_URL: postgres://bss:bss@db:5432/bss
+      PORT: "4100"
+    depends_on:
+      db:
+        condition: service_healthy
+    # not published: the browser reaches the API through the web container's /api/v1 proxy
+
+  web:
+    build:
+      context: .
+      dockerfile: apps/web/Dockerfile
+      args:
+        API_INTERNAL_URL: http://api:4100
+    restart: unless-stopped
+    ports:
+      - "${WEB_PORT:-3200}:3000"
+    depends_on:
+      api:
+        condition: service_healthy
 
 volumes:
   bss-db:

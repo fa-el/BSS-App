@@ -9,12 +9,20 @@ export class ApiRequestError extends Error {
   }
 }
 
+/** Notified when the session is missing (401) or no group is selected (NO_GROUP); see AuthProvider. */
+type AuthListener = (reason: "unauthorized" | "no-group") => void;
+let authListener: AuthListener | null = null;
+export const onAuthProblem = (fn: AuthListener | null) => {
+  authListener = fn;
+};
+
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   let res: Response;
   try {
     res = await fetch(`${API_URL}${path}`, {
       ...init,
-      headers: { ...(init.body ? { "content-type": "application/json" } : {}), ...init.headers },
+      // FormData bodies set their own multipart content-type
+      headers: { ...(typeof init.body === "string" ? { "content-type": "application/json" } : {}), ...init.headers },
       cache: "no-store",
     });
   } catch {
@@ -24,6 +32,8 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   const body = await res.json().catch(() => null);
   if (!res.ok) {
     const err = body?.error;
+    if (res.status === 401 && !path.startsWith("/auth/login") && !path.startsWith("/auth/register")) authListener?.("unauthorized");
+    if (err?.code === "NO_GROUP") authListener?.("no-group");
     throw new ApiRequestError(res.status, err?.code ?? "ERROR", err?.message ?? `HTTP ${res.status}`, err?.details);
   }
   return body as T;
@@ -32,6 +42,29 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
 const json = (method: string, body?: unknown): RequestInit => ({ method, body: body === undefined ? undefined : JSON.stringify(body) });
 
 export type Status = "DRAFT" | "FINALIZED";
+
+export type Role = "owner" | "admin" | "user" | "guest";
+
+export interface GroupRef {
+  id: number;
+  name: string;
+  role: Role;
+}
+
+export interface Me {
+  user: { id: number; username: string; isOwner: boolean };
+  groups: GroupRef[];
+  activeGroup: GroupRef | null;
+}
+
+export interface Member {
+  userId: number;
+  username: string;
+  role: Role;
+  isActive: boolean;
+  lastLoginAt: string | null;
+  joinedAt: string;
+}
 
 export interface Participant {
   id: number;
@@ -89,6 +122,9 @@ export interface TransactionListRow {
   promoParking: number | null;
   totalFinalAmount: number | null;
   participantCount: number;
+  createdByName: string | null;
+  deletedAt: string | null;
+  deletedByName: string | null;
 }
 
 export interface TransactionParticipant {
@@ -114,6 +150,8 @@ export interface TransactionDetail {
   transactionDate: string;
   merchant: string | null;
   notes: string | null;
+  paymentTo: string | null;
+  paymentAccount: string | null;
   storeId: number | null;
   store: { id: number; name: string; isActive: boolean } | null;
   application: { id: number; name: string } | null;
@@ -123,10 +161,19 @@ export interface TransactionDetail {
   finalizedAt: string | null;
   participants: TransactionParticipant[];
   items: TransactionItem[];
-  events: { id: number; action: string; note: string | null; createdAt: string }[];
+  events: { id: number; action: string; note: string | null; createdAt: string; byName: string | null }[];
+  createdAt: string;
+  createdByName: string | null;
+  deletedAt: string | null;
+  deletedByName: string | null;
 }
 
 export type Result = CalcResult & { source: "live" | "snapshot"; status: Status; finalizedAt: string | null };
+
+export interface PaymentInfo {
+  paymentTo: string | null;
+  paymentAccount: string | null;
+}
 
 export interface Dashboard {
   transactionCount: number;
@@ -147,6 +194,23 @@ function qs(params: Record<string, string | number | boolean | undefined>) {
 }
 
 export const api = {
+  login: (username: string, password: string) => request<Me>("/auth/login", json("POST", { username, password })),
+  logout: () => request<void>("/auth/logout", json("POST")),
+  registration: () => request<{ enabled: boolean }>("/auth/registration"),
+  register: (username: string, password: string) => request<Me>("/auth/register", json("POST", { username, password })),
+  me: () => request<Me>("/auth/me"),
+  selectGroup: (groupId: number) => request<Me>("/auth/me/group", json("PUT", { groupId })),
+  changePassword: (currentPassword: string, newPassword: string) => request<void>("/auth/me/password", json("PUT", { currentPassword, newPassword })),
+  createGroup: (name: string) => request<Me>("/groups", json("POST", { name })),
+  renameGroup: (name: string) => request<Me>("/groups/current", json("PATCH", { name })),
+  members: () => request<Member[]>("/members"),
+  memberCandidates: () => request<{ id: number; username: string }[]>("/members/candidates"),
+  addMember: (body: { username: string; password?: string; role: Exclude<Role, "owner"> }) =>
+    request<{ userId: number; username: string; role: Role; created: boolean }>("/members", json("POST", body)),
+  updateMemberRole: (userId: number, role: Exclude<Role, "owner">) => request(`/members/${userId}`, json("PATCH", { role })),
+  removeMember: (userId: number) => request<void>(`/members/${userId}`, json("DELETE")),
+  resetMemberPassword: (userId: number, newPassword: string) => request<void>(`/members/${userId}/password`, json("PUT", { newPassword })),
+
   dashboard: () => request<Dashboard>("/dashboard"),
 
   participants: (params: { q?: string; active?: boolean } = {}) => request<Participant[]>(`/participants${qs(params)}`),
@@ -168,7 +232,7 @@ export const api = {
     request<StoreItem>(`/stores/${id}/items/${itemId}`, json("PATCH", body)),
   deleteStoreItem: (id: number, itemId: number) => request<void>(`/stores/${id}/items/${itemId}`, json("DELETE")),
 
-  transactions: (params: { q?: string; status?: Status | ""; storeId?: number; applicationId?: number; dateFrom?: string; dateTo?: string; page?: number }) =>
+  transactions: (params: { q?: string; status?: Status | "DELETED" | ""; storeId?: number; applicationId?: number; dateFrom?: string; dateTo?: string; page?: number }) =>
     request<{ data: TransactionListRow[]; page: number; pageSize: number; total: number }>(`/transactions${qs(params)}`),
   createTransaction: (body: { storeId: number; transactionDate: string; notes?: string; participantIds?: number[]; storeItemIds?: number[] }) =>
     request<{ id: number }>("/transactions", json("POST", body)),
@@ -195,5 +259,15 @@ export const api = {
   results: (id: number) => request<Result>(`/transactions/${id}/results`),
   finalize: (id: number, body: { acknowledgeIssues?: boolean; note?: string }) => request<Result>(`/transactions/${id}/finalize`, json("POST", body)),
   reopen: (id: number, reason: string) => request<TransactionDetail>(`/transactions/${id}/reopen`, json("POST", { reason })),
+  savePaymentInfo: (id: number, body: { paymentTo: string | null; paymentAccount: string | null }) =>
+    request<PaymentInfo>(`/transactions/${id}/payment-info`, json("PUT", body)),
+  recentPaymentInfo: () => request<PaymentInfo[]>("/payment-info/recent"),
+  telegramStatus: () => request<{ configured: boolean }>("/telegram/status"),
+  telegramCaption: (id: number) => request<{ caption: string }>(`/transactions/${id}/telegram-caption`),
+  sendTelegram: (id: number, photo: Blob) => {
+    const form = new FormData();
+    form.set("photo", photo, "ringkasan-pembayaran.png");
+    return request<{ sent: boolean }>(`/transactions/${id}/telegram`, { method: "POST", body: form });
+  },
   exportUrl: (id: number) => `${API_URL}/transactions/${id}/export.xlsx`,
 };

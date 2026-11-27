@@ -8,6 +8,7 @@ import { AppBadge, Alert, Button, Card, Empty, Input, PageHeader, StatusBadge } 
 import { api, type Status } from "@/lib/api";
 import { formatDate, formatRupiah } from "@/lib/format";
 import { useAsync } from "@/lib/use-async";
+import { useAuth } from "@/lib/auth";
 
 export default function TransactionsPage() {
   return (
@@ -20,6 +21,7 @@ export default function TransactionsPage() {
 function TransactionList() {
   const router = useRouter();
   const params = useSearchParams();
+  const { can } = useAuth();
   const [storeId, setStoreId] = useState<number | undefined>(Number(params.get("storeId")) || undefined);
   const [applicationId, setApplicationId] = useState<number | undefined>(Number(params.get("applicationId")) || undefined);
   const { data: stores } = useAsync(() => api.stores(), []);
@@ -44,9 +46,11 @@ function TransactionList() {
         title="Transaksi"
         subtitle="Riwayat belanja bersama"
         actions={
-          <Link href="/transactions/new" className="rounded-md bg-brand-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-brand-700">
-            + Transaksi baru
-          </Link>
+          can("write") && (
+            <Link href="/transactions/new" className="rounded-md bg-brand-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-brand-700">
+              + Transaksi baru
+            </Link>
+          )
         }
       />
       <Card>
@@ -74,6 +78,7 @@ function TransactionList() {
               { value: "", label: "Semua status" },
               { value: "DRAFT", label: "Draft" },
               { value: "FINALIZED", label: "Final" },
+              { value: "DELETED", label: "Dihapus" },
             ]}
           />
           <Input type="date" value={dateFrom} onChange={(e) => resetPage(setDateFrom)(e.target.value)} title="Dari tanggal" />
@@ -107,12 +112,22 @@ function TransactionList() {
                     <td className="py-2.5">
                       <Link href={`/transactions/${t.id}`} className="font-medium text-brand-700 hover:underline">{t.name}</Link>
                       <AppBadge name={t.applicationName} />
-                      <p className="text-xs text-slate-500">{t.transactionCode}</p>
+                      <p className="text-xs text-slate-500">
+                        {t.transactionCode}
+                        {t.createdByName && <> · oleh {t.createdByName}</>}
+                        {t.deletedAt && <span className="text-red-600"> · dihapus{t.deletedByName ? ` oleh ${t.deletedByName}` : ""}</span>}
+                      </p>
                     </td>
                     <td className="py-2.5">{formatDate(t.transactionDate)}</td>
                     <td className="py-2.5 text-right tabular-nums">{t.participantCount}</td>
                     <td className="py-2.5 text-right tabular-nums">{formatRupiah(t.totalFinalAmount ?? t.finalPrice + t.parkingAmount)}</td>
-                    <td className="py-2.5 text-right"><StatusBadge status={t.status} /></td>
+                    <td className="py-2.5 text-right">
+                      {t.deletedAt ? (
+                        <span className="inline-flex rounded-full bg-red-100 px-2 py-0.5 text-xs font-medium text-red-800">Dihapus</span>
+                      ) : (
+                        <StatusBadge status={t.status} />
+                      )}
+                    </td>
                   </tr>
                 ))}
               </tbody>

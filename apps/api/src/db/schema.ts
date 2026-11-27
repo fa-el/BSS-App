@@ -28,15 +28,78 @@ const audit = {
   deletedBy: fk("deleted_by"),
 };
 
+/* -------------------------------------------------------------------- auth */
+
+export const ROLES = ["owner", "admin", "user", "guest"] as const;
+export type Role = (typeof ROLES)[number];
+
+export const users = pgTable(
+  "users",
+  {
+    id: bigserial("id", { mode: "number" }).primaryKey(),
+    username: varchar("username", { length: 50 }).notNull(),
+    passwordHash: text("password_hash").notNull(),
+    /** owner accounts may create groups */
+    isOwner: boolean("is_owner").notNull().default(false),
+    isActive: boolean("is_active").notNull().default(true),
+    lastGroupId: fk("last_group_id"),
+    lastLoginAt: timestamp("last_login_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [uniqueIndex("users_username_uq").on(sql`lower(${t.username})`)],
+);
+
+export const groups = pgTable("groups", {
+  id: bigserial("id", { mode: "number" }).primaryKey(),
+  name: varchar("name", { length: 100 }).notNull(),
+  ...audit,
+});
+
+/** Role is per group: the same user can be admin in one group and guest in another. */
+export const groupMembers = pgTable(
+  "group_members",
+  {
+    id: bigserial("id", { mode: "number" }).primaryKey(),
+    groupId: fk("group_id").notNull().references(() => groups.id, { onDelete: "restrict" }),
+    userId: fk("user_id").notNull().references(() => users.id, { onDelete: "restrict" }),
+    role: varchar("role", { length: 20, enum: ROLES }).notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    createdBy: fk("created_by"),
+  },
+  (t) => [
+    uniqueIndex("group_members_uq").on(t.groupId, t.userId),
+    index("group_members_user_idx").on(t.userId),
+    check("group_members_role_chk", sql`${t.role} in ('owner', 'admin', 'user', 'guest')`),
+  ],
+);
+
+export const sessions = pgTable(
+  "sessions",
+  {
+    id: bigserial("id", { mode: "number" }).primaryKey(),
+    /** sha256 of the cookie token; the raw token is never stored */
+    tokenHash: varchar("token_hash", { length: 64 }).notNull(),
+    userId: fk("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+    activeGroupId: fk("active_group_id").references(() => groups.id, { onDelete: "set null" }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+  },
+  (t) => [uniqueIndex("sessions_token_uq").on(t.tokenHash), index("sessions_user_idx").on(t.userId)],
+);
+
+/* ------------------------------------------------------------- master data */
+
 export const participants = pgTable(
   "participants",
   {
     id: bigserial("id", { mode: "number" }).primaryKey(),
     name: varchar("name", { length: 100 }).notNull(),
+    groupId: fk("group_id").references(() => groups.id, { onDelete: "restrict" }),
     isActive: boolean("is_active").notNull().default(true),
     ...audit,
   },
-  (t) => [index("participants_name_idx").on(t.name)],
+  (t) => [index("participants_name_idx").on(t.name), index("participants_group_idx").on(t.groupId)],
 );
 
 /** Ordering source, e.g. Grab, Gojek, or a brand's own app (Fore). */
@@ -99,6 +162,7 @@ export const transactions = pgTable(
   {
     id: bigserial("id", { mode: "number" }).primaryKey(),
     transactionCode: varchar("transaction_code", { length: 50 }).notNull().unique(),
+    groupId: fk("group_id").references(() => groups.id, { onDelete: "restrict" }),
     name: varchar("name", { length: 150 }).notNull(),
     storeId: fk("store_id").references(() => stores.id, { onDelete: "restrict" }),
     // copied from the store like `name`, so finalized transactions keep their source app
@@ -109,6 +173,9 @@ export const transactions = pgTable(
     parkingAmount: money("parking_amount").notNull().default(0),
     status: varchar("status", { length: 20, enum: TRANSACTION_STATUS }).notNull().default("DRAFT"),
     notes: text("notes"),
+    // where participants should send their share, e.g. "Farly OVO" + phone/account number
+    paymentTo: varchar("payment_to", { length: 150 }),
+    paymentAccount: varchar("payment_account", { length: 100 }),
     // snapshot summary, filled on finalize
     totalItemAmount: money("total_item_amount"),
     promoParking: money("promo_parking"),
@@ -124,6 +191,7 @@ export const transactions = pgTable(
     index("transactions_date_idx").on(t.transactionDate),
     index("transactions_status_idx").on(t.status),
     index("transactions_store_idx").on(t.storeId),
+    index("transactions_group_idx").on(t.groupId),
   ],
 );
 

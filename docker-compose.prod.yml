@@ -1,0 +1,65 @@
+# Production stack — separate project, containers and volume from the development stack.
+#   cp .env.production.example .env.production   (fill in the values)
+#   bun run prod:up                               → http://<host>:${WEB_PORT}
+name: bss-prod
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-bss}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD wajib diisi di .env.production}
+      POSTGRES_DB: ${POSTGRES_DB:-bss}
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    # not published: only the api container talks to the database
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      retries: 10
+    logging: *logging
+
+  api:
+    build:
+      context: .
+      dockerfile: apps/api/Dockerfile
+    image: bss-prod-api
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      PORT: "4100"
+      DATABASE_URL: postgres://${POSTGRES_USER:-bss}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-bss}
+      COOKIE_SECURE: ${COOKIE_SECURE:-false}
+      ALLOW_REGISTRATION: ${ALLOW_REGISTRATION:-true}
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
+    depends_on:
+      db:
+        condition: service_healthy
+    # not published: the browser reaches it through the web container's /api/v1 proxy
+    logging: *logging
+
+  web:
+    build:
+      context: .
+      dockerfile: apps/web/Dockerfile
+      args:
+        API_INTERNAL_URL: http://api:4100
+    image: bss-prod-web
+    restart: unless-stopped
+    ports:
+      - "${WEB_BIND:-0.0.0.0}:${WEB_PORT:-3200}:3000"
+    depends_on:
+      api:
+        condition: service_healthy
+    logging: *logging
+
+volumes:
+  db-data:

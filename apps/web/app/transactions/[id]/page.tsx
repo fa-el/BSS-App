@@ -5,11 +5,13 @@ import { useParams, useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 import { Matrix } from "@/components/matrix";
 import { ParticipantPicker } from "@/components/participant-picker";
+import { PaymentInfoCard } from "@/components/payment-info";
 import { Issues, Reconciliation, ResultTable, Summary } from "@/components/results";
 import { AppBadge, Alert, Button, Card, Field, Input, PageHeader, StatusBadge } from "@/components/ui";
 import { api, ApiRequestError, type Result, type TransactionDetail } from "@/lib/api";
 import { formatDate, formatDateTime, formatRupiah, parseRupiah } from "@/lib/format";
 import { useAsync } from "@/lib/use-async";
+import { useAuth } from "@/lib/auth";
 
 export default function TransactionDetailPage() {
   const id = Number(useParams<{ id: string }>().id);
@@ -17,6 +19,7 @@ export default function TransactionDetailPage() {
   const { data: detail, error, reload: reloadDetail, setData: setDetail } = useAsync(() => api.transaction(id), [id]);
   const { data: result, reload: reloadResult, setData: setResult } = useAsync(() => api.results(id), [id]);
   const [message, setMessage] = useState<{ tone: "error" | "success"; text: string } | null>(null);
+  const { can } = useAuth();
 
   const reloadAll = async () => {
     await Promise.all([reloadDetail(), reloadResult()]);
@@ -26,6 +29,11 @@ export default function TransactionDetailPage() {
   if (error) return <Alert tone="error" title="Gagal memuat transaksi">{error.message}</Alert>;
   if (!detail) return <p className="text-sm text-slate-500">Memuat…</p>;
   const locked = detail.status === "FINALIZED";
+  const deleted = !!detail.deletedAt;
+  const canWrite = can("write") && !deleted;
+  // inputs are disabled when finalized, deleted, or the role may not edit transactions
+  const readOnly = locked || !canWrite;
+  const showFinalize = !deleted && (detail.status === "DRAFT" ? can("write") : can("manage"));
 
   return (
     <>
@@ -37,7 +45,12 @@ export default function TransactionDetailPage() {
             <StatusBadge status={detail.status} />
           </span>
         }
-        subtitle={`${detail.transactionCode} · ${formatDate(detail.transactionDate)}`}
+        subtitle={
+          <>
+            {detail.transactionCode} · {formatDate(detail.transactionDate)} · diinput oleh{" "}
+            <strong className="font-medium text-slate-700">{detail.createdByName ?? "—"}</strong> ({formatDateTime(detail.createdAt)})
+          </>
+        }
         actions={
           <>
             <Link href={`/transactions/${id}/result`} className="rounded-md bg-white px-3 py-1.5 text-sm font-medium text-slate-700 ring-1 ring-slate-300 hover:bg-slate-50">
@@ -46,7 +59,7 @@ export default function TransactionDetailPage() {
             <a href={api.exportUrl(id)} className="rounded-md bg-white px-3 py-1.5 text-sm font-medium text-slate-700 ring-1 ring-slate-300 hover:bg-slate-50">
               Ekspor XLSX
             </a>
-            {!locked && (
+            {!locked && canWrite && (
               <Button
                 variant="ghost"
                 className="text-red-600 hover:bg-red-50"
@@ -77,7 +90,14 @@ export default function TransactionDetailPage() {
           </Alert>
         </div>
       )}
-      {locked && (
+      {deleted && (
+        <div className="mb-4">
+          <Alert tone="error" title="Transaksi ini sudah dihapus">
+            Dihapus oleh <strong>{detail.deletedByName ?? "—"}</strong> pada {formatDateTime(detail.deletedAt!)}. Data ditampilkan hanya untuk dibaca.
+          </Alert>
+        </div>
+      )}
+      {locked && !deleted && (
         <div className="mb-4">
           <Alert tone="info" title="Transaksi sudah final">
             Data terkunci dan hasil disimpan sebagai snapshot{detail.finalizedAt ? ` (${formatDateTime(detail.finalizedAt)})` : ""}. Buka kembali transaksi untuk mengubah data.
@@ -86,12 +106,12 @@ export default function TransactionDetailPage() {
       )}
 
       <div className="space-y-4">
-        <HeaderCard detail={detail} locked={locked} onSaved={reloadDetail} onError={showError} />
-        <ParticipantsCard detail={detail} locked={locked} onChanged={reloadAll} onError={showError} />
+        <HeaderCard detail={detail} locked={readOnly} onSaved={reloadDetail} onError={showError} />
+        <ParticipantsCard detail={detail} locked={readOnly} onChanged={reloadAll} onError={showError} />
         <Card title="Item belanja × peserta">
           <Matrix
             detail={detail}
-            locked={locked}
+            locked={readOnly}
             onSaved={(r) => setResult(r)}
             onStructureChange={reloadAll}
             onError={showError}
@@ -101,7 +121,7 @@ export default function TransactionDetailPage() {
           <PricingCard
             detail={detail}
             result={result}
-            locked={locked}
+            locked={readOnly}
             onSaved={(r, pricing) => {
               setResult(r);
               setDetail({ ...detail, ...pricing });
@@ -119,17 +139,27 @@ export default function TransactionDetailPage() {
             )}
           </Card>
         </div>
-        {result && (
-          <FinalizeCard
-            detail={detail}
-            result={result}
-            onDone={async (text) => {
-              setMessage({ tone: "success", text });
-              await reloadAll();
-            }}
+        <div className="grid items-start gap-4 lg:grid-cols-2">
+          {result && showFinalize && (
+            <FinalizeCard
+              detail={detail}
+              result={result}
+              onDone={async (text) => {
+                setMessage({ tone: "success", text });
+                await reloadAll();
+              }}
+              onError={showError}
+            />
+          )}
+          <PaymentInfoCard
+            layout="stack"
+            readOnly={!canWrite}
+            transactionId={detail.id}
+            value={detail}
+            onSaved={(info) => setDetail({ ...detail, ...info })}
             onError={showError}
           />
-        )}
+        </div>
         {detail.events.length > 0 && (
           <Card title="Riwayat status">
             <ul className="space-y-1.5 text-sm">
@@ -137,6 +167,7 @@ export default function TransactionDetailPage() {
                 <li key={e.id} className="flex gap-3">
                   <span className="w-40 shrink-0 text-slate-500">{formatDateTime(e.createdAt)}</span>
                   <span className="font-medium">{e.action === "FINALIZE" ? "Finalisasi" : e.action === "REOPEN" ? "Dibuka kembali" : e.action}</span>
+                  <span className="text-slate-500">oleh {e.byName ?? "—"}</span>
                   {e.note && <span className="text-slate-600">— {e.note}</span>}
                 </li>
               ))}

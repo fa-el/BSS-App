@@ -1,7 +1,10 @@
 {
   "name": "bss-app",
   "private": true,
-  "workspaces": ["apps/*", "packages/*"],
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
   "scripts": {
     "db:up": "docker compose up -d db",
     "db:down": "docker compose down",
@@ -10,6 +13,16 @@
     "dev:api": "bun --cwd apps/api run dev",
     "dev:web": "bun --cwd apps/web run dev",
     "test": "bun test packages apps/api",
-    "typecheck": "bun --cwd packages/core run typecheck && bun --cwd apps/api run typecheck && bun --cwd apps/web run typecheck"
+    "typecheck": "bun --cwd packages/core run typecheck && bun --cwd apps/api run typecheck && bun --cwd apps/web run typecheck",
+    "docker:up": "docker compose up -d --build",
+    "docker:down": "docker compose down",
+    "docker:logs": "docker compose logs -f api web",
+    "docker:seed": "docker compose exec api bun src/db/seed.ts",
+    "prod:up": "docker compose -f docker-compose.prod.yml --env-file .env.production up -d --build",
+    "prod:down": "docker compose -f docker-compose.prod.yml --env-file .env.production down",
+    "prod:logs": "docker compose -f docker-compose.prod.yml --env-file .env.production logs -f api web",
+    "prod:ps": "docker compose -f docker-compose.prod.yml --env-file .env.production ps",
+    "prod:backup": "sh scripts/prod-backup.sh",
+    "prod:create-owner": "docker compose -f docker-compose.prod.yml --env-file .env.production exec api bun src/db/create-owner.ts"
   }
 }

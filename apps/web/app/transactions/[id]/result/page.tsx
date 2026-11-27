@@ -2,21 +2,52 @@
 
 import Link from "next/link";
 import { useParams } from "next/navigation";
-import { useState } from "react";
+import { toBlob } from "html-to-image";
+import { useRef, useState } from "react";
+import { PaymentInfoCard } from "@/components/payment-info";
 import { Issues, Reconciliation, ResultTable, Summary } from "@/components/results";
 import { AppBadge, Alert, Button, Card, PageHeader, StatusBadge } from "@/components/ui";
 import { api } from "@/lib/api";
 import { formatDate, formatDateTime, formatRupiah } from "@/lib/format";
 import { useAsync } from "@/lib/use-async";
+import { useAuth } from "@/lib/auth";
+import { withLightTheme } from "@/lib/theme";
 
 export default function ResultPage() {
   const id = Number(useParams<{ id: string }>().id);
-  const { data, error } = useAsync(() => Promise.all([api.transaction(id), api.results(id)]), [id]);
+  const { data, error, setData } = useAsync(() => Promise.all([api.transaction(id), api.results(id)]), [id]);
+  const { data: telegram } = useAsync(() => api.telegramStatus(), []);
   const [hideZero, setHideZero] = useState(false);
+  const [message, setMessage] = useState<{ tone: "error" | "success"; text: string } | null>(null);
+  const [sending, setSending] = useState(false);
+  const summaryRef = useRef<HTMLDivElement>(null);
+  const { can } = useAuth();
+
+  /** Renders the "Ringkasan pembayaran per peserta" section to PNG and sends it with the payment caption. */
+  async function sendToTelegram() {
+    if (!summaryRef.current) return;
+    setMessage(null);
+    try {
+      const { caption } = await api.telegramCaption(id);
+      if (!confirm(`Kirim ringkasan ke Telegram dengan caption berikut?\n\n${caption}`)) return;
+      setSending(true);
+      // shared images always use the light palette, whatever theme the sender is viewing
+      const node = summaryRef.current;
+      const blob = await withLightTheme(() => toBlob(node, { pixelRatio: 2, backgroundColor: "#fcfdfe", cacheBust: true }));
+      if (!blob) throw new Error("Gagal membuat gambar ringkasan");
+      await api.sendTelegram(id, blob);
+      setMessage({ tone: "success", text: "Ringkasan pembayaran terkirim ke Telegram." });
+    } catch (e) {
+      setMessage({ tone: "error", text: (e as Error).message });
+    } finally {
+      setSending(false);
+    }
+  }
 
   if (error) return <Alert tone="error">{error.message}</Alert>;
   if (!data) return <p className="text-sm text-slate-500">Memuat…</p>;
   const [detail, result] = data;
+  const canWrite = can("write") && !detail.deletedAt;
   const payers = result.participants.filter((p) => p.subtotal !== 0 || p.finalAmount !== 0);
   // items ordered by each participant (result participantId = transaction participant id)
   const itemsOf = (tpId: number) =>
@@ -39,6 +70,16 @@ export default function ResultPage() {
           <>
             <Link href={`/transactions/${id}`} className="rounded-md px-3 py-1.5 text-sm text-slate-600 hover:bg-slate-100">← Kembali</Link>
             <a href={api.exportUrl(id)} className="rounded-md bg-white px-3 py-1.5 text-sm font-medium text-slate-700 ring-1 ring-slate-300 hover:bg-slate-50">Ekspor XLSX</a>
+            {canWrite && (
+            <Button
+              variant="secondary"
+              onClick={sendToTelegram}
+              disabled={sending || !telegram?.configured}
+              title={telegram && !telegram.configured ? "Isi TELEGRAM_BOT_TOKEN dan TELEGRAM_CHAT_ID di apps/api/.env" : undefined}
+            >
+              {sending ? "Mengirim…" : "Kirim ke Telegram"}
+            </Button>
+            )}
             <Button onClick={() => window.print()}>Cetak / PDF</Button>
           </>
         }
@@ -48,7 +89,34 @@ export default function ResultPage() {
           <Alert tone="warning">Transaksi masih draft — angka di bawah adalah preview dan dapat berubah sampai transaksi difinalisasi.</Alert>
         </div>
       )}
+      {message && (
+        <div className="no-print mb-4">
+          <Alert tone={message.tone}>{message.text}</Alert>
+        </div>
+      )}
+      {canWrite && telegram && !telegram.configured && (
+        <div className="no-print mb-4">
+          <Alert tone="info">
+            Tombol <strong>Kirim ke Telegram</strong> aktif setelah <code>TELEGRAM_BOT_TOKEN</code> dan <code>TELEGRAM_CHAT_ID</code> diisi di <code>apps/api/.env</code> lalu API di-restart.
+          </Alert>
+        </div>
+      )}
       <div className="space-y-4">
+        <div className="no-print">
+          <PaymentInfoCard
+            readOnly={!canWrite}
+            transactionId={id}
+            value={detail}
+            onSaved={(info) => setData([{ ...detail, ...info }, result])}
+            onError={(text) => setMessage({ tone: "error", text })}
+          />
+        </div>
+        {(detail.paymentTo || detail.paymentAccount) && (
+          <div className="hidden rounded-md border border-slate-300 px-3 py-2 text-sm print:block">
+            <strong>Pembayaran ke:</strong> {[detail.paymentTo, detail.paymentAccount].filter(Boolean).join(" — ")}
+          </div>
+        )}
+        <div ref={summaryRef}>
         <Card title="Ringkasan pembayaran per peserta">
           <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3 print:grid-cols-2">
             {payers.map((p) => (
@@ -81,6 +149,7 @@ export default function ResultPage() {
             {payers.length === 0 && <p className="text-sm text-slate-500">Belum ada tagihan.</p>}
           </div>
         </Card>
+        </div>
         <div className="grid gap-4 lg:grid-cols-[1fr_340px]">
           <Card
             title="Rincian per peserta"

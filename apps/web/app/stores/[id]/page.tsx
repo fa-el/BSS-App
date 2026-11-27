@@ -8,11 +8,13 @@ import { AppBadge, NoAppBadge, Alert, Button, Card, Empty, Field, Input, PageHea
 import { api, type StoreDetail, type StoreItem } from "@/lib/api";
 import { formatRupiah, parseRupiah } from "@/lib/format";
 import { useAsync } from "@/lib/use-async";
+import { useAuth } from "@/lib/auth";
 
 export default function StoreDetailPage() {
   const id = Number(useParams<{ id: string }>().id);
   const { data: store, error, reload } = useAsync(() => api.store(id), [id]);
   const [message, setMessage] = useState<string | null>(null);
+  const canManage = useAuth().can("manage");
 
   async function run(fn: () => Promise<unknown>) {
     setMessage(null);
@@ -35,43 +37,56 @@ export default function StoreDetailPage() {
         actions={
           <>
             <Link href="/stores" className="rounded-md px-3 py-1.5 text-sm text-slate-600 hover:bg-slate-100">← Daftar toko</Link>
-            <Link href={`/stores?copyFrom=${store.id}`} className="rounded-md bg-white px-3 py-1.5 text-sm font-medium text-slate-700 ring-1 ring-slate-300 hover:bg-slate-50">
-              Salin toko
-            </Link>
+            {canManage && (
+              <Link href={`/stores?copyFrom=${store.id}`} className="rounded-md bg-white px-3 py-1.5 text-sm font-medium text-slate-700 ring-1 ring-slate-300 hover:bg-slate-50">
+                Salin toko
+              </Link>
+            )}
             <Link href={`/transactions?storeId=${store.id}`} className="rounded-md bg-white px-3 py-1.5 text-sm font-medium text-slate-700 ring-1 ring-slate-300 hover:bg-slate-50">
               Transaksi toko ini
             </Link>
-            <Button variant="secondary" onClick={() => run(() => api.updateStore(store.id, { isActive: !store.isActive }))}>
-              {store.isActive ? "Nonaktifkan" : "Aktifkan"}
-            </Button>
+            {canManage && (
+              <Button variant="secondary" onClick={() => run(() => api.updateStore(store.id, { isActive: !store.isActive }))}>
+                {store.isActive ? "Nonaktifkan" : "Aktifkan"}
+              </Button>
+            )}
           </>
         }
       />
       {message && <div className="mb-4"><Alert tone="error">{message}</Alert></div>}
       <div className="space-y-4">
-        <StoreInfoCard store={store} onSave={(body) => run(() => api.updateStore(store.id, body))} />
+        {canManage && <StoreInfoCard store={store} onSave={(body) => run(() => api.updateStore(store.id, body))} />}
         <Card title={`Barang (${store.items.filter((i) => i.isActive).length} aktif)`}>
-          <Alert tone="info">
-            Perubahan nama/harga langsung berlaku untuk transaksi <strong>draft</strong> yang memakai barang ini. Transaksi final tidak berubah.
-          </Alert>
+          {canManage && (
+            <Alert tone="info">
+              Perubahan nama/harga langsung berlaku untuk transaksi <strong>draft</strong> yang memakai barang ini. Transaksi final tidak berubah.
+            </Alert>
+          )}
           <div className="mt-3 overflow-x-auto">
             <table className="w-full min-w-[520px] text-sm">
               <thead>
                 <tr className="border-b border-slate-200 text-left text-xs text-slate-500">
                   <th className="py-2 font-medium">Nama barang</th>
                   <th className="w-40 py-2 text-right font-medium">Harga satuan</th>
-                  <th className="w-48 py-2 text-right font-medium">Aksi</th>
+                  {canManage && <th className="w-48 py-2 text-right font-medium">Aksi</th>}
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
                 {store.items.map((item) => (
-                  <ItemRow key={item.id} storeId={store.id} item={item} run={run} />
+                  canManage ? (
+                    <ItemRow key={item.id} storeId={store.id} item={item} run={run} />
+                  ) : (
+                    <tr key={item.id} className={cx(!item.isActive && "text-slate-400")}>
+                      <td className="py-2">{item.itemName}{!item.isActive && " (nonaktif)"}</td>
+                      <td className="py-2 text-right tabular-nums">{formatRupiah(item.unitPrice)}</td>
+                    </tr>
+                  )
                 ))}
               </tbody>
             </table>
             {store.items.length === 0 && <Empty>Belum ada barang.</Empty>}
           </div>
-          <AddItem storeId={store.id} run={run} />
+          {canManage && <AddItem storeId={store.id} run={run} />}
         </Card>
       </div>
     </>

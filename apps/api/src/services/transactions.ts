@@ -1,5 +1,6 @@
 import { calculate, type CalcInput, type CalcResult } from "@bss/core";
 import { and, asc, count, desc, eq, gte, ilike, inArray, isNull, lte, or, sql, sum, type SQL } from "drizzle-orm";
+import { alias } from "drizzle-orm/pg-core";
 import { db, type Tx } from "../db/client";
 import {
   applications,
@@ -12,11 +13,21 @@ import {
   transactionItems,
   transactionParticipants,
   transactions,
+  users,
   type TransactionStatus,
 } from "../db/schema";
 import { ApiError, conflict, notFound, unprocessable } from "../errors";
 
 type Executor = typeof db | Tx;
+
+/** Who performs a write and in which group (from the session). */
+export interface Actor {
+  userId: number;
+  groupId: number;
+}
+
+const creator = alias(users, "creator");
+const deleter = alias(users, "deleter");
 
 /* ------------------------------------------------------------------ helpers */
 
@@ -25,14 +36,23 @@ function generateCode(date: string) {
   return `BSS-${date.replaceAll("-", "")}-${rand}`;
 }
 
-async function getHeader(ex: Executor, id: number, forUpdate = false) {
+async function getHeader(ex: Executor, id: number, forUpdate = false, includeDeleted = false) {
   const query = ex
     .select()
     .from(transactions)
-    .where(and(eq(transactions.id, id), isNull(transactions.deletedAt)));
+    .where(and(eq(transactions.id, id), includeDeleted ? undefined : isNull(transactions.deletedAt)));
   const [row] = forUpdate ? await query.for("update") : await query;
   if (!row) throw notFound("Transaksi");
   return row;
+}
+
+/**
+ * Group isolation for every /transactions/:id route: a transaction of another group is
+ * reported as not found. Deleted transactions stay readable (to show who deleted them).
+ */
+export async function assertTransactionInGroup(id: number, groupId: number) {
+  const [row] = await db.select({ groupId: transactions.groupId }).from(transactions).where(eq(transactions.id, id));
+  if (!row || row.groupId !== groupId) throw notFound("Transaksi");
 }
 
 async function getDraft(ex: Executor, id: number) {
@@ -105,7 +125,8 @@ async function buildCalcInput(ex: Executor, transactionId: number, pricing: { fi
 
 export interface ListFilter {
   q?: string;
-  status?: TransactionStatus;
+  /** DELETED lists soft-deleted transactions only */
+  status?: TransactionStatus | "DELETED";
   storeId?: number;
   applicationId?: number;
   dateFrom?: string;
@@ -114,13 +135,17 @@ export interface ListFilter {
   pageSize?: number;
 }
 
-export async function listTransactions(f: ListFilter) {
-  const where: SQL[] = [isNull(transactions.deletedAt)];
+export async function listTransactions(groupId: number, f: ListFilter) {
+  const where: SQL[] = [eq(transactions.groupId, groupId)];
+  if (f.status === "DELETED") where.push(sql`${transactions.deletedAt} is not null`);
+  else {
+    where.push(isNull(transactions.deletedAt));
+    if (f.status) where.push(eq(transactions.status, f.status));
+  }
   if (f.q) {
     const like = `%${f.q}%`;
     where.push(or(ilike(transactions.name, like), ilike(transactions.transactionCode, like), ilike(transactions.merchant, like))!);
   }
-  if (f.status) where.push(eq(transactions.status, f.status));
   if (f.storeId) where.push(eq(transactions.storeId, f.storeId));
   if (f.applicationId) where.push(eq(transactions.applicationId, f.applicationId));
   if (f.dateFrom) where.push(gte(transactions.transactionDate, f.dateFrom));
@@ -152,11 +177,16 @@ export async function listTransactions(f: ListFilter) {
         promoParking: transactions.promoParking,
         totalFinalAmount: transactions.totalFinalAmount,
         participantCount: sql<number>`coalesce(${participantCount.n}, 0)::int`,
+        createdByName: creator.username,
+        deletedAt: transactions.deletedAt,
+        deletedByName: deleter.username,
         updatedAt: transactions.updatedAt,
       })
       .from(transactions)
       .leftJoin(participantCount, eq(participantCount.transactionId, transactions.id))
       .leftJoin(applications, eq(applications.id, transactions.applicationId))
+      .leftJoin(creator, eq(creator.id, transactions.createdBy))
+      .leftJoin(deleter, eq(deleter.id, transactions.deletedBy))
       .where(and(...where))
       .orderBy(desc(transactions.transactionDate), desc(transactions.id))
       .limit(pageSize)
@@ -176,7 +206,7 @@ export interface CreateInput {
 }
 
 /** Transaction name and merchant are taken from the store. */
-export async function createTransaction(input: CreateInput) {
+export async function createTransaction(input: CreateInput, actor: Actor) {
   return db.transaction(async (tx) => {
     const [store] = await tx.select().from(stores).where(and(eq(stores.id, input.storeId), isNull(stores.deletedAt)));
     if (!store) throw unprocessable("STORE_NOT_FOUND", "Toko tidak ditemukan");
@@ -185,6 +215,9 @@ export async function createTransaction(input: CreateInput) {
       .insert(transactions)
       .values({
         transactionCode: generateCode(input.transactionDate),
+        groupId: actor.groupId,
+        createdBy: actor.userId,
+        updatedBy: actor.userId,
         name: store.name,
         merchant: store.name,
         storeId: store.id,
@@ -222,19 +255,30 @@ export async function updateTransaction(id: number, input: { transactionDate?: s
   });
 }
 
-export async function deleteTransaction(id: number) {
+export async function deleteTransaction(id: number, actor: Actor) {
   return db.transaction(async (tx) => {
     await getDraft(tx, id);
-    await tx.update(transactions).set({ deletedAt: new Date() }).where(eq(transactions.id, id));
+    await tx.update(transactions).set({ deletedAt: new Date(), deletedBy: actor.userId }).where(eq(transactions.id, id));
   });
 }
 
 export async function getTransactionDetail(id: number) {
-  const header = await getHeader(db, id);
-  const [tps, items, events] = await Promise.all([
+  const header = await getHeader(db, id, false, true);
+  const [tps, items, events, people] = await Promise.all([
     loadParticipants(db, id),
     loadItems(db, id),
-    db.select().from(transactionEvents).where(eq(transactionEvents.transactionId, id)).orderBy(desc(transactionEvents.createdAt)),
+    db
+      .select({ id: transactionEvents.id, action: transactionEvents.action, note: transactionEvents.note, createdAt: transactionEvents.createdAt, byName: users.username })
+      .from(transactionEvents)
+      .leftJoin(users, eq(users.id, transactionEvents.createdBy))
+      .where(eq(transactionEvents.transactionId, id))
+      .orderBy(desc(transactionEvents.createdAt)),
+    db
+      .select({ createdByName: creator.username, deletedByName: deleter.username })
+      .from(transactions)
+      .leftJoin(creator, eq(creator.id, transactions.createdBy))
+      .leftJoin(deleter, eq(deleter.id, transactions.deletedBy))
+      .where(eq(transactions.id, id)),
   ]);
   const [store] = header.storeId
     ? await db.select({ id: stores.id, name: stores.name, isActive: stores.isActive }).from(stores).where(eq(stores.id, header.storeId))
@@ -246,6 +290,8 @@ export async function getTransactionDetail(id: number) {
     ...header,
     store: store ?? null,
     application: application ?? null,
+    createdByName: people[0]?.createdByName ?? null,
+    deletedByName: people[0]?.deletedByName ?? null,
     participants: tps,
     items: items.map((i) => ({
       id: i.id,
@@ -255,7 +301,7 @@ export async function getTransactionDetail(id: number) {
       sortOrder: i.sortOrder,
       quantities: i.quantities,
     })),
-    events: events.map((e) => ({ id: e.id, action: e.action, note: e.note, createdAt: e.createdAt })),
+    events,
   };
 }
 
@@ -263,10 +309,12 @@ export async function getTransactionDetail(id: number) {
 
 async function insertParticipants(tx: Tx, transactionId: number, participantIds: number[]) {
   const ids = [...new Set(participantIds)];
+  const [trx] = await tx.select({ groupId: transactions.groupId }).from(transactions).where(eq(transactions.id, transactionId));
+  // only participants of the transaction's own group
   const masters = await tx
     .select({ id: participants.id, name: participants.name, isActive: participants.isActive })
     .from(participants)
-    .where(and(inArray(participants.id, ids), isNull(participants.deletedAt)));
+    .where(and(inArray(participants.id, ids), isNull(participants.deletedAt), eq(participants.groupId, trx!.groupId!)));
   const missing = ids.filter((pid) => !masters.some((m) => m.id === pid));
   if (missing.length) throw unprocessable("PARTICIPANT_NOT_FOUND", "Sebagian peserta tidak ditemukan", { missing });
   const inactive = masters.filter((m) => !m.isActive);
@@ -485,7 +533,7 @@ export type ResultResponse = CalcResult & { source: "live" | "snapshot"; status:
 
 /** Live calculation from stored data. Pricing may be overridden for preview only (not saved). */
 export async function calculateTransaction(id: number, override?: { finalPrice?: number; parkingAmount?: number }): Promise<ResultResponse> {
-  const header = await getHeader(db, id);
+  const header = await getHeader(db, id, false, true);
   const input = await buildCalcInput(db, id, {
     finalPrice: override?.finalPrice ?? header.finalPrice,
     parkingAmount: override?.parkingAmount ?? header.parkingAmount,
@@ -495,7 +543,7 @@ export async function calculateTransaction(id: number, override?: { finalPrice?:
 
 /** Finalized transactions return the stored snapshot; drafts are calculated live. */
 export async function getResults(id: number): Promise<ResultResponse> {
-  const header = await getHeader(db, id);
+  const header = await getHeader(db, id, false, true);
   if (header.status !== "FINALIZED") return calculateTransaction(id);
 
   const rows = await db
@@ -541,7 +589,7 @@ export async function getResults(id: number): Promise<ResultResponse> {
   };
 }
 
-export async function finalizeTransaction(id: number, opts: { acknowledgeIssues?: boolean; note?: string }) {
+export async function finalizeTransaction(id: number, opts: { acknowledgeIssues?: boolean; note?: string }, actor?: Actor) {
   await db.transaction(async (tx) => {
     const header = await getDraft(tx, id);
     const input = await buildCalcInput(tx, id, { finalPrice: header.finalPrice, parkingAmount: header.parkingAmount });
@@ -598,6 +646,7 @@ export async function finalizeTransaction(id: number, opts: { acknowledgeIssues?
     await tx.insert(transactionEvents).values({
       transactionId: id,
       action: "FINALIZE",
+      createdBy: actor?.userId ?? null,
       note: [opts.note, blocking.length ? `Dikonfirmasi dengan masalah: ${blocking.map((i) => i.code).join(", ")}` : null]
         .filter(Boolean)
         .join(" — ") || null,
@@ -607,7 +656,7 @@ export async function finalizeTransaction(id: number, opts: { acknowledgeIssues?
   return getResults(id);
 }
 
-export async function reopenTransaction(id: number, reason: string) {
+export async function reopenTransaction(id: number, reason: string, actor?: Actor) {
   if (!reason.trim()) throw unprocessable("REASON_REQUIRED", "Alasan membuka kembali transaksi wajib diisi");
   await db.transaction(async (tx) => {
     const header = await getHeader(tx, id, true);
@@ -616,6 +665,7 @@ export async function reopenTransaction(id: number, reason: string) {
     await tx.insert(transactionEvents).values({
       transactionId: id,
       action: "REOPEN",
+      createdBy: actor?.userId ?? null,
       note: reason.trim(),
       payload: JSON.stringify({ header, results: snapshot }),
     });
@@ -638,8 +688,8 @@ export async function reopenTransaction(id: number, reason: string) {
 
 /* ---------------------------------------------------------------- dashboard */
 
-export async function getDashboard() {
-  const notDeleted = isNull(transactions.deletedAt);
+export async function getDashboard(groupId: number) {
+  const notDeleted = and(isNull(transactions.deletedAt), eq(transactions.groupId, groupId))!;
   const [[counts], [finalized], recent, [participantCount]] = await Promise.all([
     db
       .select({
@@ -676,7 +726,7 @@ export async function getDashboard() {
     db
       .select({ n: count() })
       .from(participants)
-      .where(and(isNull(participants.deletedAt), eq(participants.isActive, true))),
+      .where(and(isNull(participants.deletedAt), eq(participants.isActive, true), eq(participants.groupId, groupId))),
   ]);
   return {
     transactionCount: counts?.total ?? 0,
@@ -691,3 +741,39 @@ export async function getDashboard() {
 }
 
 export { ApiError };
+
+/* ------------------------------------------------------------- payment info */
+
+/**
+ * Payment destination does not affect the calculation, so it stays editable after finalization
+ * (it is often only known once someone has paid the bill).
+ */
+export async function savePaymentInfo(id: number, input: { paymentTo?: string | null; paymentAccount?: string | null }) {
+  await getHeader(db, id);
+  const [row] = await db
+    .update(transactions)
+    .set({
+      ...(input.paymentTo !== undefined ? { paymentTo: input.paymentTo?.trim() || null } : {}),
+      ...(input.paymentAccount !== undefined ? { paymentAccount: input.paymentAccount?.trim() || null } : {}),
+      updatedAt: new Date(),
+    })
+    .where(eq(transactions.id, id))
+    .returning({ paymentTo: transactions.paymentTo, paymentAccount: transactions.paymentAccount });
+  return row!;
+}
+
+/** Most recently used payment destinations, for quick re-use. */
+export async function recentPaymentInfo(groupId: number, limit = 10) {
+  const rows = await db
+    .select({
+      paymentTo: transactions.paymentTo,
+      paymentAccount: transactions.paymentAccount,
+      lastUsed: sql<string>`max(${transactions.updatedAt})`,
+    })
+    .from(transactions)
+    .where(and(isNull(transactions.deletedAt), eq(transactions.groupId, groupId), sql`${transactions.paymentTo} is not null`))
+    .groupBy(transactions.paymentTo, transactions.paymentAccount)
+    .orderBy(desc(sql`max(${transactions.updatedAt})`))
+    .limit(limit);
+  return rows.map(({ paymentTo, paymentAccount }) => ({ paymentTo: paymentTo!, paymentAccount }));
+}
